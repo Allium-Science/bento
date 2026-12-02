@@ -2,14 +2,33 @@ package tracing
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/warpstreamlabs/bento/internal/message"
 )
+
+// isNoop reports whether prov is the provider installed when tracing is off.
+// A span it starts records nothing and carries no identity of its own, so a
+// nil *Span, whose methods all do nothing, stands in for it without the
+// context, span and message copies that starting one costs per message.
+func isNoop(prov trace.TracerProvider) bool {
+	_, ok := prov.(noop.TracerProvider)
+	return ok
+}
+
+// carriesRecordingSpan reports whether the part's context holds a span that
+// records, which with a no-op provider can only have come from outside: a
+// program embedding Bento that attached its own. Such a part takes the
+// ordinary path, so that span is left exactly as it would have been.
+func carriesRecordingSpan(part *message.Part) bool {
+	return trace.SpanFromContext(message.GetContext(part)).IsRecording()
+}
 
 const (
 	name = "bento"
@@ -52,6 +71,9 @@ func GetTraceID(p *message.Part) string {
 // and returns a new message with that span embedded. The original message is
 // unchanged.
 func WithChildSpan(prov trace.TracerProvider, operationName string, part *message.Part) (*message.Part, *Span) {
+	if isNoop(prov) && !carriesRecordingSpan(part) {
+		return part, nil
+	}
 	span := GetActiveSpan(part)
 	if span == nil {
 		ctx, t := prov.Tracer(name).Start(part.GetContext(), operationName)
@@ -69,6 +91,12 @@ func WithChildSpan(prov trace.TracerProvider, operationName string, part *messag
 // child spans, and returns a new message with those spans embedded. The
 // original message is unchanged.
 func WithChildSpans(prov trace.TracerProvider, operationName string, batch message.Batch) (message.Batch, []*Span) {
+	if isNoop(prov) && !slices.ContainsFunc(batch, func(p *message.Part) bool {
+		return p != nil && carriesRecordingSpan(p)
+	}) {
+		// Callers index the spans by message, so the slice keeps its length.
+		return batch, make([]*Span, len(batch))
+	}
 	spans := make([]*Span, 0, len(batch))
 	newParts := make(message.Batch, len(batch))
 	for i, part := range batch {
@@ -114,6 +142,9 @@ func WithSiblingSpans(prov trace.TracerProvider, operationName string, batch mes
 // InitSpans sets up OpenTracing spans on each message part if one does not
 // already exist.
 func InitSpans(prov trace.TracerProvider, operationName string, batch message.Batch) {
+	if isNoop(prov) {
+		return
+	}
 	for i, p := range batch {
 		batch[i] = InitSpan(prov, operationName, p)
 	}
@@ -122,6 +153,9 @@ func InitSpans(prov trace.TracerProvider, operationName string, batch message.Ba
 // InitSpan sets up an OpenTracing span on a message part if one does not
 // already exist.
 func InitSpan(prov trace.TracerProvider, operationName string, part *message.Part) *message.Part {
+	if isNoop(prov) {
+		return part
+	}
 	if GetActiveSpan(part) != nil {
 		return part
 	}

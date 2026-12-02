@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
  - upgrade `opensearch-go` from `v4.5.0` to `v5.2.1` @pcbeingused333
+ - Processors, inputs and outputs no longer start a tracing span per message when no `tracer` is configured, which removes a context, span and message copy allocation from each message @slai11
 
 ### Fixed
 
