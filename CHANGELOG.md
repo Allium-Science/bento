@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
  - upgrade `opensearch-go` from `v4.5.0` to `v5.2.1` @pcbeingused333
+ - Messages with a structured body, such as after a `mapping` or `jq` processor, are now serialised to JSON without reflection, which is faster and allocates less. The output is byte for byte what it was, and documents the new path cannot reproduce exactly are serialised as before @slai11
 
 ### Fixed
 

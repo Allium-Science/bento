@@ -60,6 +60,13 @@ func decodeJSON(rawBytes []byte) (structured any, err error) {
 }
 
 func encodeJSON(d any) (rawBytes []byte) {
+	if rawBytes, ok := encodeJSONFast(d); ok {
+		return rawBytes
+	}
+	return encodeJSONStd(d)
+}
+
+func encodeJSONStd(d any) (rawBytes []byte) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
