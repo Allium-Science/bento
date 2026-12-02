@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
  - upgrade `opensearch-go` from `v4.5.0` to `v5.2.1` @pcbeingused333
+ - `jq` processor no longer copies each message's metadata when the query does not reference `$metadata` @slai11
 
 ### Fixed
 

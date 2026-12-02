@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/itchyny/gojq"
 
@@ -130,6 +131,9 @@ type jqProc struct {
 	outRaw bool
 	log    log.Modular
 	code   *gojq.Code
+	// False when the query cannot read $metadata, which spares copying every
+	// message's metadata into a map nothing looks at.
+	usesMetadata bool
 }
 
 func newJQ(queryStr string, raw, outputRaw bool, mgr bundle.NewManagement) (*jqProc, error) {
@@ -148,6 +152,9 @@ func newJQ(queryStr string, raw, outputRaw bool, mgr bundle.NewManagement) (*jqP
 	if err != nil {
 		return nil, fmt.Errorf("error compiling jq query: %w", err)
 	}
+	// The printed query spells every variable reference the same way. A match
+	// inside a string literal only costs the copy it would have cost anyway.
+	j.usesMetadata = strings.Contains(query.String(), "$metadata")
 
 	return j, nil
 }
@@ -199,7 +206,10 @@ func (j *jqProc) Process(ctx context.Context, msg *message.Part) ([]*message.Par
 	if err != nil {
 		return nil, err
 	}
-	metadata := j.getPartMetadata(msg)
+	var metadata map[string]any
+	if j.usesMetadata {
+		metadata = j.getPartMetadata(msg)
+	}
 
 	emitted, err := safeQuery(in, metadata, j.code)
 	if err != nil {
