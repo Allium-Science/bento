@@ -37,6 +37,17 @@ func GetAllBytes(m Batch) [][]byte {
 //------------------------------------------------------------------------------
 
 func decodeJSON(rawBytes []byte) (structured any, err error) {
+	// The fast path reproduces the UseNumber tree only. With float64 numbers
+	// the standard library does the work.
+	if useNumber {
+		if structured, ok := decodeJSONFast(rawBytes); ok {
+			return structured, nil
+		}
+	}
+	return decodeJSONStd(rawBytes)
+}
+
+func decodeJSONStd(rawBytes []byte) (structured any, err error) {
 	dec := json.NewDecoder(bytes.NewReader(rawBytes))
 	if useNumber {
 		dec.UseNumber()

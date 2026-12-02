@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
  - upgrade `opensearch-go` from `v4.5.0` to `v5.2.1` @pcbeingused333
+ - Parsing a message's JSON for processors such as `mapping` and `jq` is faster and allocates less. Documents it does not handle, including every malformed one, still go through `encoding/json`, so results and errors are unchanged @slai11
 
 ### Fixed
 
