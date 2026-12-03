@@ -122,24 +122,102 @@ func (e *Executor) MapOnto(part *message.Part, index int, msg Message) (*message
 	return e.mapPart(part, index, msg)
 }
 
-func (e *Executor) mapPart(appendTo *message.Part, index int, reference Message) (*message.Part, error) {
-	var valuePtr *any
-	var parseErr error
-
-	lazyValue := func() *any {
-		if valuePtr == nil && parseErr == nil {
-			if jObj, err := reference.Get(index).AsStructured(); err == nil {
-				valuePtr = &jObj
-			} else {
-				if errors.Is(err, message.ErrMessagePartNotExist) {
-					parseErr = errors.New("message is empty")
-				} else {
-					parseErr = fmt.Errorf("parse as json: %w", err)
-				}
-			}
-		}
-		return valuePtr
+// structuredParseErr describes why a message could not be referenced as
+// structured data.
+func structuredParseErr(err error) error {
+	if errors.Is(err, message.ErrMessagePartNotExist) {
+		return errors.New("message is empty")
 	}
+	return fmt.Errorf("parse as json: %w", err)
+}
+
+// explainNoContext replaces a missing context error with one that says why the
+// message could not be referenced as structured data.
+func explainNoContext(ctxErr query.ErrNoContext, parseErr error) error {
+	if ctxErr.FieldName != "" {
+		return fmt.Errorf("unable to reference message as structured (with 'this.%v'): %w", ctxErr.FieldName, parseErr)
+	}
+	return fmt.Errorf("unable to reference message as structured (with 'this'): %w", parseErr)
+}
+
+// lazyBatchPart resolves the structured form of a message of a batch on first
+// use and remembers the outcome, so that a mapping which never reads the
+// message body never pays for parsing it.
+type lazyBatchPart struct {
+	reference Message
+	index     int
+	valuePtr  *any
+	parseErr  error
+}
+
+// ContextValue returns the structured form of the message, or nil if it could
+// not be parsed.
+func (l *lazyBatchPart) ContextValue() *any {
+	if l.valuePtr == nil && l.parseErr == nil {
+		if jObj, err := l.reference.Get(l.index).AsStructured(); err == nil {
+			l.valuePtr = &jObj
+		} else {
+			l.parseErr = structuredParseErr(err)
+		}
+	}
+	return l.valuePtr
+}
+
+// The metadata methods look the message up in the batch at the time of the read,
+// which lets a lazyBatchPart stand in for the message as the metadata source
+// without the message being looked up when the mapping never reads it.
+
+func (l *lazyBatchPart) MetaSetMut(key string, value any) {
+	l.reference.Get(l.index).MetaSetMut(key, value)
+}
+
+func (l *lazyBatchPart) MetaGetStr(key string) string {
+	return l.reference.Get(l.index).MetaGetStr(key)
+}
+
+func (l *lazyBatchPart) MetaGetMut(key string) (any, bool) {
+	return l.reference.Get(l.index).MetaGetMut(key)
+}
+
+func (l *lazyBatchPart) MetaDelete(key string) {
+	l.reference.Get(l.index).MetaDelete(key)
+}
+
+func (l *lazyBatchPart) MetaIterMut(f func(k string, v any) error) error {
+	return l.reference.Get(l.index).MetaIterMut(f)
+}
+
+func (l *lazyBatchPart) MetaIterStr(f func(k, v string) error) error {
+	return l.reference.Get(l.index).MetaIterStr(f)
+}
+
+// execStatements runs each statement of the mapping in order and returns the
+// first statement that failed along with its error.
+func (e *Executor) execStatements(ctx query.FunctionContext, onto AssignmentContext) (Statement, error) {
+	for _, stmt := range e.statements {
+		if err := stmt.Execute(ctx, onto); err != nil {
+			return stmt, err
+		}
+	}
+	return nil, nil
+}
+
+// failedAssignment annotates the error of a failed statement with the line of
+// the statement. When the statement tried to reference the message as
+// structured data after parsing it had failed, the error says why.
+func (e *Executor) failedAssignment(stmt Statement, err error, lazy *lazyBatchPart) error {
+	var line int
+	if len(e.input) > 0 && len(stmt.Input()) > 0 {
+		line, _ = LineAndColOf(e.input, stmt.Input())
+	}
+	if ctxErr, ok := errors.AsType[query.ErrNoContext](err); ok && lazy.parseErr != nil {
+		err = explainNoContext(ctxErr, lazy.parseErr)
+	}
+	return fmt.Errorf("failed assignment (line %v): %w", line, err)
+}
+
+func (e *Executor) mapPart(appendTo *message.Part, index int, reference Message) (*message.Part, error) {
+	lazy := &lazyBatchPart{reference: reference, index: index}
 
 	var newPart *message.Part
 	var newValue any = value.Nothing(nil)
@@ -155,36 +233,19 @@ func (e *Executor) mapPart(appendTo *message.Part, index int, reference Message)
 
 	vars := map[string]any{}
 
-	for _, stmt := range e.statements {
-		err := stmt.Execute(query.FunctionContext{
-			Maps:     e.maps,
-			Vars:     vars,
-			Index:    index,
-			MsgBatch: reference,
-			NewMeta:  newPart,
-			NewValue: &newValue,
-		}.WithValueFunc(lazyValue),
-			AssignmentContext{
-				Vars:  vars,
-				Meta:  newPart,
-				Value: &newValue,
-			},
-		)
-		if err != nil {
-			var line int
-			if len(e.input) > 0 && len(stmt.Input()) > 0 {
-				line, _ = LineAndColOf(e.input, stmt.Input())
-			}
-			var ctxErr query.ErrNoContext
-			if parseErr != nil && errors.As(err, &ctxErr) {
-				if ctxErr.FieldName != "" {
-					err = fmt.Errorf("unable to reference message as structured (with 'this.%v'): %w", ctxErr.FieldName, parseErr)
-				} else {
-					err = fmt.Errorf("unable to reference message as structured (with 'this'): %w", parseErr)
-				}
-			}
-			return nil, fmt.Errorf("failed assignment (line %v): %w", line, err)
-		}
+	if stmt, err := e.execStatements(query.FunctionContext{
+		Maps:     e.maps,
+		Vars:     vars,
+		Index:    index,
+		MsgBatch: reference,
+		NewMeta:  newPart,
+		NewValue: &newValue,
+	}.WithValueFunc(lazy.ContextValue), AssignmentContext{
+		Vars:  vars,
+		Meta:  newPart,
+		Value: &newValue,
+	}); err != nil {
+		return nil, e.failedAssignment(stmt, err, lazy)
 	}
 
 	switch newValue.(type) {
@@ -253,6 +314,35 @@ func (e *Executor) Exec(ctx query.FunctionContext) (any, error) {
 	}
 
 	return newObj, nil
+}
+
+// ExecValue executes the mapping from the perspective of a message of a batch
+// and returns the resulting root value without building a message. The mapping
+// can reference the message with `this` and read its metadata, the message
+// being parsed as structured data only if the mapping reads it. Failures are
+// reported as MapPart reports them. Metadata of the message cannot be assigned.
+// Functions such as `from(n)` read other messages of the batch, whereas at the
+// top level of the mapping `this` refers to the message at index.
+func (e *Executor) ExecValue(index int, reference Message) (any, error) {
+	lazy := &lazyBatchPart{reference: reference, index: index}
+
+	var newValue any = value.Nothing(nil)
+	vars := map[string]any{}
+
+	if stmt, err := e.execStatements(query.FunctionContext{
+		Maps:     e.maps,
+		Vars:     vars,
+		Index:    index,
+		MsgBatch: reference,
+		NewMeta:  lazy,
+		NewValue: &newValue,
+	}.WithValueFunc(lazy.ContextValue), AssignmentContext{
+		Vars:  vars,
+		Value: &newValue,
+	}); err != nil {
+		return nil, e.failedAssignment(stmt, err, lazy)
+	}
+	return newValue, nil
 }
 
 // ExecOnto a provided assignment context.
