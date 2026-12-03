@@ -609,3 +609,98 @@ func TestQueries(t *testing.T) {
 		})
 	}
 }
+
+func TestExecValue(t *testing.T) {
+	metaKey := "foo"
+
+	newBatch := func(contents ...string) message.Batch {
+		batch := make(message.Batch, len(contents))
+		for i, c := range contents {
+			batch[i] = message.NewPart([]byte(c))
+		}
+		return batch
+	}
+
+	tests := map[string]struct {
+		mapping *Executor
+		batch   message.Batch
+		index   int
+		output  any
+		err     bool
+	}{
+		"this field": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewJSONAssignment(), query.NewFieldFunction("bar")),
+			),
+			batch:  newBatch(`{"bar":"baz"}`),
+			output: "baz",
+		},
+		"this field of the indexed message": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewJSONAssignment(), query.NewFieldFunction("bar")),
+			),
+			batch:  newBatch(`{"bar":"first"}`, `{"bar":"second"}`),
+			index:  1,
+			output: "second",
+		},
+		"this field of a non JSON message": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewJSONAssignment(), query.NewFieldFunction("bar")),
+			),
+			batch: newBatch(`not json`),
+			err:   true,
+		},
+		"this field of an empty message": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewJSONAssignment(), query.NewFieldFunction("bar")),
+			),
+			batch: newBatch(``),
+			err:   true,
+		},
+		"literal ignores a non JSON message": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewJSONAssignment(), query.NewLiteralFunction("", "ok")),
+			),
+			batch:  newBatch(`not json`),
+			output: "ok",
+		},
+		"assigning nothing": {
+			mapping: NewExecutor("", nil, nil),
+			batch:   newBatch(`{"bar":"baz"}`),
+			output:  value.Nothing(nil),
+		},
+		"metadata cannot be assigned": {
+			mapping: NewExecutor("", nil, nil,
+				NewSingleStatement(nil, NewMetaAssignment(&metaKey), query.NewLiteralFunction("", "bar")),
+			),
+			batch: newBatch(`{"bar":"baz"}`),
+			err:   true,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			res, err := test.mapping.ExecValue(test.index, test.batch)
+			if test.err {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.output, res)
+		})
+	}
+}
+
+func TestMapOntoDoesNotTouchBatchUnlessMessageIsRead(t *testing.T) {
+	mapping := NewExecutor("", nil, nil,
+		NewSingleStatement(nil, NewJSONAssignment(), query.NewLiteralFunction("", "ok")),
+	)
+
+	batch := message.Batch{nil}
+
+	part, err := mapping.MapOnto(message.NewPart(nil), 0, batch)
+	require.NoError(t, err)
+	require.NotNil(t, part)
+
+	assert.Nil(t, batch[0])
+}

@@ -16,6 +16,10 @@ import (
 type MessageBatchBloblangExecutor struct {
 	oldBatch message.Batch
 	exe      *mapping.Executor
+
+	// oldBatch as the interface the mapping executor takes, referring to the
+	// field above so that calls do not allocate a new interface value.
+	boxedBatch mapping.Message
 }
 
 // BloblangExecutor instantiates a mechanism for executing a given bloblang
@@ -32,10 +36,12 @@ func (b MessageBatch) BloblangExecutor(blobl *bloblang.Executor) *MessageBatchBl
 		msg[i] = m.part
 	}
 
-	return &MessageBatchBloblangExecutor{
+	e := &MessageBatchBloblangExecutor{
 		oldBatch: msg,
 		exe:      uw,
 	}
+	e.boxedBatch = &e.oldBatch
+	return e
 }
 
 // Query executes a parsed Bloblang mapping on a message batch, from the
@@ -46,7 +52,7 @@ func (b MessageBatch) BloblangExecutor(blobl *bloblang.Executor) *MessageBatchBl
 // This method allows mappings to perform windowed aggregations across message
 // batches.
 func (b MessageBatchBloblangExecutor) Query(index int) (*Message, error) {
-	res, err := b.exe.MapPart(index, b.oldBatch)
+	res, err := b.exe.MapPart(index, b.boxedBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +90,51 @@ func (b MessageBatchBloblangExecutor) QueryValue(index int) (any, error) {
 	return res, nil
 }
 
+// QueryMessageValue executes a parsed Bloblang mapping on a message batch, from
+// the perspective of a particular message index, and returns the raw value
+// result or an error if the mapping fails. Unlike QueryValue the mapping can
+// read the message itself: `this`, metadata with `@` and everything else Query
+// can read resolve. The error bloblang.ErrRootDeleted is returned if the root
+// of the mapping value is deleted, and nil is returned if the mapping assigns
+// nothing.
+//
+// Where Query fails for the same mapping and message the error is the same.
+// Additionally a mapping that assigns metadata fails here, where Query allows
+// it.
+//
+// At the top level of the mapping `this` refers to the message at the index,
+// including within `from(n)`. Use `json("path").from(n)` to read another
+// message of the batch.
+//
+// The message is only parsed as structured data if the mapping reads it, with
+// `this` or `json()`, and as with Query the parsed form is cached on the
+// message. Like Query, concurrent calls that read the same message before it
+// has been parsed are not safe.
+//
+// Values of type map[string]any and []any in the result are copies that are
+// safe to mutate. Other reference types, including byte slices, typed maps and
+// slices, and values nested inside them, may share memory with the message and
+// must not be modified. A byte slice result, such as the result of content() or
+// a bytes() method, is returned as []byte and is not parsed. A string field is
+// returned as a string even if its content is valid JSON. A number in a body
+// parsed from JSON text is a json.Number unless the BENTO_USE_NUMBER environment
+// variable is set to false, and numbers computed by the mapping are int64 or
+// float64.
+func (b MessageBatchBloblangExecutor) QueryMessageValue(index int) (any, error) {
+	res, err := b.exe.ExecValue(index, b.boxedBatch)
+	if err != nil {
+		return nil, err
+	}
+
+	switch res.(type) {
+	case value.Delete:
+		return nil, bloblang.ErrRootDeleted
+	case value.Nothing:
+		return nil, nil
+	}
+	return res, nil
+}
+
 // Mutate executes a parsed Bloblang mapping onto a message within the
 // batch, where the contents of the message are mutated directly rather than
 // creating an entirely new object.
@@ -99,7 +150,7 @@ func (b MessageBatchBloblangExecutor) QueryValue(index int) (any, error) {
 // will behave differently. In the root of the mapping the right-hand keywords
 // `root` and `this` refer to the same mutable root of the output document.
 func (b MessageBatchBloblangExecutor) Mutate(index int) (*Message, error) {
-	res, err := b.exe.MapOnto(b.oldBatch[index], index, b.oldBatch)
+	res, err := b.exe.MapOnto(b.oldBatch[index], index, b.boxedBatch)
 	if err != nil {
 		return nil, err
 	}
