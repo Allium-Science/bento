@@ -142,13 +142,30 @@ func (s *schemaRegistryEncoder) getAvroEncoder(ctx context.Context, info SchemaI
 		}
 	}
 
+	// Decided once per schema: when the schema is not fully supported the
+	// reader stays nil and goavro reads every message.
+	var rawJSONReader *avroRawJSONReader
+	if s.avroRawJSON {
+		r, err := newAvroRawJSONReader(schema)
+		if err != nil {
+			s.logger.Debugf("Avro schema %v is read by goavro, not the single-pass JSON reader: %v", info.ID, err)
+		} else {
+			rawJSONReader = r
+		}
+	}
+
 	return func(m *service.Message) error {
 		b, err := m.AsBytes()
 		if err != nil {
 			return err
 		}
 
-		datum, _, err := codec.NativeFromTextual(b)
+		var datum any
+		if s.avroRawJSON {
+			datum, err = avroNativeFromRawJSON(codec, rawJSONReader, b)
+		} else {
+			datum, _, err = codec.NativeFromTextual(b)
+		}
 		if err != nil {
 			return err
 		}
