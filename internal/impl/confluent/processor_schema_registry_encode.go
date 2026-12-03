@@ -102,7 +102,7 @@ type schemaRegistryEncoder struct {
 	avroNestedSchemas  bool
 	schemaRefreshAfter time.Duration
 
-	schemas    map[string]cachedSchemaEncoder
+	schemas    map[string]*cachedSchemaEncoder
 	cacheMut   sync.RWMutex
 	requestMut sync.Mutex
 	shutSig    *shutdown.Signaller
@@ -179,7 +179,7 @@ func newSchemaRegistryEncoder(
 		avroRawJSON:        avroRawJSON,
 		avroNestedSchemas:  avroNestedSchemas,
 		schemaRefreshAfter: schemaRefreshAfter,
-		schemas:            map[string]cachedSchemaEncoder{},
+		schemas:            map[string]*cachedSchemaEncoder{},
 		shutSig:            shutdown.NewSignaller(),
 		logger:             mgr.Logger(),
 		mgr:                mgr,
@@ -293,7 +293,7 @@ func (s *schemaRegistryEncoder) refreshEncoders() {
 	if len(purgeTargets) > 0 {
 		s.cacheMut.Lock()
 		for _, k := range purgeTargets {
-			if s.schemas[k].lastUsedUnixSeconds < purgeTargetTime {
+			if c, ok := s.schemas[k]; ok && atomic.LoadInt64(&c.lastUsedUnixSeconds) < purgeTargetTime {
 				delete(s.schemas, k)
 			}
 		}
@@ -309,11 +309,15 @@ func (s *schemaRegistryEncoder) refreshEncoders() {
 				s.logger.Errorf("Failed to refresh schema subject '%v': %v", k, err)
 			} else {
 				s.cacheMut.Lock()
-				s.schemas[k] = cachedSchemaEncoder{
-					encoder:                encoder,
-					id:                     id,
-					lastUpdatedUnixSeconds: s.nowFn().Unix(),
-					lastUsedUnixSeconds:    s.schemas[k].lastUsedUnixSeconds,
+				// The entry is replaced rather than mutated because readers
+				// use its encoder and id without holding the lock.
+				if prev, ok := s.schemas[k]; ok {
+					s.schemas[k] = &cachedSchemaEncoder{
+						encoder:                encoder,
+						id:                     id,
+						lastUpdatedUnixSeconds: s.nowFn().Unix(),
+						lastUsedUnixSeconds:    atomic.LoadInt64(&prev.lastUsedUnixSeconds),
+					}
 				}
 				s.cacheMut.Unlock()
 			}
@@ -379,7 +383,7 @@ func (s *schemaRegistryEncoder) getEncoder(subject string) (schemaEncoder, int, 
 	}
 
 	s.cacheMut.Lock()
-	s.schemas[subject] = cachedSchemaEncoder{
+	s.schemas[subject] = &cachedSchemaEncoder{
 		lastUsedUnixSeconds:    s.nowFn().Unix(),
 		lastUpdatedUnixSeconds: s.nowFn().Unix(),
 		id:                     id,
